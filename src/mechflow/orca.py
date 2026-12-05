@@ -45,14 +45,16 @@ def _block(text):
 
 
 def render_input(settings, kind, xyzfile, charge, mult, scan=None, overrides=None, neb_end=None, restart_allxyz=None,
-                 neb_ts=None):
+                 neb_ts=None, constraints=None):
     """Text of orca.inp for a job of kind 'opt' | 'scan' | 'optts' | 'irc' | 'sp' | 'neb' | 'nebend'.
 
     'sp' is the Step 5 single point: the method and keywords of settings['single_point'] instead of orca.method
     and orca.keywords, with the same SCF and solvent blocks.
     scan = (i, j, first, last, npoints) with 0-based atom numbers, as ORCA expects.
     neb_end: for an NEB, the xyz file of its other end (NEB_END_XYZFILE); restart_allxyz: a path to start from;
-    neb_ts: a TS guess the starting path goes through (NEB_TS_XYZFILE; not with restart_allxyz)."""
+    neb_ts: a TS guess the starting path goes through (NEB_TS_XYZFILE; not with restart_allxyz).
+    constraints: [(spec, comment)] held during an optimisation (%GEOM Constraints, e.g. ("B 12 44 C", "...")): the
+    contacts of an NEB end of more than one molecule (neb.constraints_file)."""
     o = settings["orca"]
     res, _ = job_settings(settings, kind, overrides)
     if kind == "sp":
@@ -73,6 +75,13 @@ def render_input(settings, kind, xyzfile, charge, mult, scan=None, overrides=Non
             out.append("    MaxIter %s   # optimisation cycles allowed per SCAN point" % o["scan_maxiter"])
         out.append("    SCAN B %d %d = %.3f, %.3f, %d END" % (i, j, d0, d1, n))
         out.append("END")
+    if constraints:
+        out.append("%GEOM")
+        out.append("    Constraints   # held during this optimisation (atoms from 0)")
+        for spec, note in constraints:
+            out.append("        { %s }%s" % (spec, ("   # " + note) if note else ""))
+        out.append("    END")
+        out.append("END")
     if kind == "neb":
         nb = settings.get("neb") or {}
         out.append("%NEB")
@@ -80,7 +89,7 @@ def render_input(settings, kind, xyzfile, charge, mult, scan=None, overrides=Non
         out.append("    NImages %d   # images between the two ends" % int((overrides or {}).get("neb_images") or
                                                                             nb.get("images") or 8))
         if restart_allxyz:
-            out.append('    Restart_ALLXYZFile "%s"   # the path of the last attempt' % restart_allxyz)
+            out.append('    Restart_ALLXYZFile "%s"   # the path to start from (every image)' % restart_allxyz)
         elif neb_ts:
             out.append('    NEB_TS_XYZFILE "%s"   # TS guess: the starting path goes from the left end through it' % neb_ts)
         for ln in _block(nb.get("block")).splitlines():
@@ -145,7 +154,8 @@ def write_job(folder, settings, kind, xyzfile, charge, mult, jobname, scan=None,
     with open(os.path.join(folder, "orca.inp"), "w") as fh:
         fh.write(render_input(settings, kind, xyzfile, charge, mult, scan, overrides,
                               neb_end=(info or {}).get("neb_end"), restart_allxyz=(info or {}).get("restart_allxyz"),
-                              neb_ts=(info or {}).get("neb_ts")))
+                              neb_ts=(info or {}).get("neb_ts"),
+                              constraints=[tuple(c) for c in (info or {}).get("constraints") or []]))
     with open(os.path.join(folder, "submit.sl"), "w") as fh:
         fh.write(render_submit(settings, kind, jobname, overrides))
     meta = {"kind": kind, "xyz": xyzfile, "charge": charge, "mult": mult, "jobname": jobname,

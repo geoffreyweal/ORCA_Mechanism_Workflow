@@ -10,6 +10,7 @@
     Step 5    energies                                     mechflow collect
 """
 import glob
+import json
 import math
 import os
 import re
@@ -890,8 +891,21 @@ def job_folders(project, species, steps, with_sp=True):
 
 def refresh(project, folders, queue=None):
     """Rewrite the inputs of prepared, not yet submitted jobs from the current settings."""
+    from .orca import META
     n = 0
     for f in folders:
-        if job_state(f, queue) == "ready" and rewrite_job(f, project.settings):
+        if job_state(f, queue) != "ready":
+            continue
+        m = read_meta(f)
+        if m and m.get("kind") == "nebend":
+            # an NEB end's held distances are taken again from its constraints file (they may have changed)
+            try:
+                m = neb.end_job_constraints(project, m)
+            except (OSError, ValueError) as exc:
+                print("%s: not rewritten (%s)" % (os.path.relpath(f, project.root), exc))
+                continue
+            with open(os.path.join(f, META), "w") as fh:
+                json.dump(m, fh, indent=1)
+        if rewrite_job(f, project.settings):
             n += 1
     return n

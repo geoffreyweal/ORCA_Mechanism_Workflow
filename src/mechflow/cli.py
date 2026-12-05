@@ -188,8 +188,27 @@ def cmd_validate(args):
         print("note:    Step 2 by NEB-CI (%d images%s): both end files for %d of %d step(s)%s" % (
             neb.images(p), (" (own: %s)" % ", ".join(own)) if own else "", len(have), len(nebs),
             "" if len(have) == len(nebs) else "; none yet for " + ", ".join(s for s in nebs if s not in have)))
+        pths = [s for s in nebs if neb.path_file(p, p.steps[s])]
+        tsg = [s for s in tsg if s not in pths]
         if tsg:
             print("note:    the NEB starts through a TS guess (neb.ts) for %d step(s): %s" % (len(tsg), ", ".join(tsg)))
+        if pths:
+            print("note:    the NEB starts from a starting path (neb.path) for %d step(s): %s" % (
+                len(pths), ", ".join("%s (%d images)" % (s, neb.images(p, p.steps[s])) for s in pths)))
+        held = 0                              # the distances NEB ends keep while they are optimised (.constraints)
+        for s in have:
+            for side, _ in neb.SIDES:
+                cf = neb.constraints_file(p, p.steps[s], side)
+                if not os.path.isfile(cf):
+                    continue
+                try:
+                    natoms = len(chem.read_xyz(neb.end_file(p, p.steps[s], side)).symbols)
+                    held += bool(neb.read_constraints(cf, natoms))
+                except (ValueError, chem.XYZError) as exc:
+                    p.errors.append("step %s: %s" % (s, exc))
+                    print("ERROR:   " + p.errors[-1])
+        if held:
+            print("note:    %d NEB end(s) keep some distances while they are optimised (their .constraints files)" % held)
     if neb.approval_on(p):
         print("note:    a chemist in the loop (approval.enabled): Step 2 and the OptTS of a step wait for 'mechflow approve'")
         for what in neb.APPROVALS:

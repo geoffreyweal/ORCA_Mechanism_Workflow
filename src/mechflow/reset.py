@@ -363,6 +363,9 @@ def _restart(project, job, folder, stamp, amplitude=None):
     dest = archive(folder, stamp, keep={k for k in keep if k}, copy=("orca.inp", "submit.sl", xyz))
     _drop_4b_acceptance(project, job, dest, stamp)
     info = {k: v for k, v in meta.items() if k not in ("kind", "xyz", "charge", "mult", "jobname", "scan", "overrides")}
+    if meta.get("kind") == "nebend":          # an NEB end keeps the distances its constraints file holds now
+        info = neb.end_job_constraints(project, dict(info, kind="nebend"))
+        info.pop("kind", None)
     info["restarts"] = info.get("restarts", 0) + 1
     if pushed:
         info["pushed"] = info.get("pushed", 0) + 1
@@ -410,12 +413,21 @@ def _restart_neb(project, job, stamp):
     if not meta:
         raise ValueError("no %s in %s, so it cannot be restarted: use --from-scratch" % (META, job.folder))
     path = neb.restart_from_path(job.folder)
-    keep = {"orca.inp", "submit.sl", META, neb.LEFT_END, neb.RIGHT_END, "NEB_ends.txt", neb.RESTART_ALLXYZ}
+    # (the TS guess and a starting path too: an NEB that runs again without a path of its own still starts from them)
+    keep = {"orca.inp", "submit.sl", META, neb.LEFT_END, neb.RIGHT_END, neb.TS_GUESS, neb.START_PATH, "NEB_ends.txt",
+            neb.RESTART_ALLXYZ}
     dest = archive(job.folder, stamp, keep=keep, copy=("orca.inp", "submit.sl"))
+    start = None
+    if not path and meta.get("restart_allxyz") == neb.START_PATH and os.path.isfile(os.path.join(job.folder, neb.START_PATH)):
+        start = neb.START_PATH
     info = {k: v for k, v in meta.items() if k not in ("kind", "xyz", "charge", "mult", "jobname", "scan", "overrides")}
     info["restarts"] = info.get("restarts", 0) + 1
-    info["restart_allxyz"] = path
+    info["restart_allxyz"] = path or start
     st = project.steps[job.item]
+    overrides = dict(st.overrides or {})
+    if path or start:                         # as many images as the path holds (ORCA reads every one)
+        overrides["neb_images"] = max(len(neb.read_allxyz(os.path.join(job.folder, path or start))) - 2, 1)
     write_job(job.folder, project.settings, "neb", meta["xyz"], meta["charge"], meta["mult"], meta["jobname"],
-              overrides=st.overrides, info=info)
-    return dest, ("runs on from its last path (%s)" % neb.ALLXYZ) if path else "runs again from its two ends"
+              overrides=overrides, info=info)
+    return dest, ("runs on from its last path (%s)" % neb.ALLXYZ) if path else \
+        ("runs again from its starting path (%s)" % neb.START_PATH) if start else "runs again from its two ends"

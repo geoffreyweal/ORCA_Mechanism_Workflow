@@ -282,6 +282,86 @@ def test_an_neb_can_start_through_a_ts_guess(hcn, fake_sbatch, capsys):
     assert stage == "CHECK" and "does not have the atoms of the NEB ends" in detail
 
 
+def test_an_neb_through_a_ts_guess_keeps_it_when_it_is_reset(hcn, fake_sbatch, capsys):
+    """An NEB through a TS guess that stopped before it wrote a path (e.g. cancelled while queued) runs again from its
+    two ends: 'mechflow reset' keeps ts_guess.xyz next to the input, which still names it (it was moved away with the
+    old attempt, and ORCA stopped at once: CANNOT OPEN FILE ts_guess.xyz)."""
+    settings(hcn, approval=True, images=4)
+    y = os.path.join(hcn, "project.yaml")
+    write(y, open(y).read().replace("  images: 4\n", '  images: 4\n  ts: "neb/{step}_ts.xyz"\n', 1))
+    run(hcn, "next", "--no-squeue")
+    fake_orca.finish_ready_jobs(hcn)
+    hcn_ends(hcn)
+    chem.write_xyz(os.path.join(hcn, "neb", "S1_ts.xyz"), chem.read_xyz(os.path.join(hcn, "neb", "S1_left.xyz")), "S1 TS guess")
+    run(hcn, "approve", "S1", "--start", "--no-squeue")
+    run(hcn, "next", "--no-squeue")
+    run(hcn, "submit", "--no-squeue")
+    folder = os.path.join(hcn, "calcs/Steps/S1/Step2Bb_NEB")
+    assert os.path.isfile(os.path.join(folder, ".submitted"))
+    capsys.readouterr()
+    run(hcn, "reset", "S1", "--stage", "NEB", "--no-squeue", "--force")
+    assert "runs again from its two ends" in capsys.readouterr().out
+    assert 'NEB_TS_XYZFILE "ts_guess.xyz"' in open(os.path.join(folder, "orca.inp")).read()
+    assert os.path.isfile(os.path.join(folder, "ts_guess.xyz"))
+
+
+def hcn_path(root, n_frames):
+    """neb/S1_path.allxyz: n_frames images from the left end to the right end (straight line), ends included"""
+    from mechflow import neb as nb
+    a = chem.read_xyz(os.path.join(root, "neb", "S1_left.xyz"))
+    b = chem.read_xyz(os.path.join(root, "neb", "S1_right.xyz"))
+    frames = []
+    for k in range(n_frames):
+        f = k / (n_frames - 1)
+        frames.append(chem.Molecule(a.symbols, [tuple(p[c] + (q[c] - p[c]) * f for c in range(3)) for p, q in zip(a.coords, b.coords)],
+                                    "S1 path image %d" % k))
+    nb.write_allxyz(os.path.join(root, "neb", "S1_path.allxyz"), frames)
+    return frames
+
+
+def test_an_neb_can_start_from_a_path_of_its_own(hcn, fake_sbatch, capsys):
+    """neb.path: a starting path (every image, e.g. points of a SCAN interpolated to 50 images) -> Restart_ALLXYZFile,
+    NImages = its images between the ends (whatever neb.images says), no TS guess; the start approval covers the path;
+    a reset of an NEB that never wrote a path of its own starts from it again, with the same number of images."""
+    from mechflow import neb as nb
+    settings(hcn, approval=True, images=4)
+    y = os.path.join(hcn, "project.yaml")
+    write(y, open(y).read().replace("  images: 4\n", '  images: 4\n  ts: "neb/{step}_ts.xyz"\n  path: "neb/{step}_path.allxyz"\n', 1))
+    run(hcn, "next", "--no-squeue")
+    fake_orca.finish_ready_jobs(hcn)
+    hcn_ends(hcn)
+    chem.write_xyz(os.path.join(hcn, "neb", "S1_ts.xyz"), chem.read_xyz(os.path.join(hcn, "neb", "S1_left.xyz")), "S1 TS guess")
+    run(hcn, "approve", "S1", "--start", "--no-squeue")
+    hcn_path(hcn, 9)                                                   # 7 images between the ends
+    stage, detail, _ = progress(hcn, "S1")
+    assert stage == "approve" and "starting path neb/S1_path.allxyz (7 images)" in detail      # a new file: approve again
+    run(hcn, "approve", "S1", "--start", "--no-squeue")
+    capsys.readouterr()
+    run(hcn, "validate")
+    out = capsys.readouterr().out
+    assert "starting path (neb.path) for 1 step(s): S1 (7 images)" in out and "through a TS guess" not in out
+    run(hcn, "next", "--no-squeue")
+    folder = os.path.join(hcn, "calcs/Steps/S1/Step2Bb_NEB")
+    inp = open(os.path.join(folder, "orca.inp")).read()
+    assert 'Restart_ALLXYZFile "start_path.allxyz"' in inp and "NImages 7" in inp and "NEB_TS_XYZFILE" not in inp
+    frames = nb.read_allxyz(os.path.join(folder, "start_path.allxyz"))
+    left = chem.read_xyz(os.path.join(folder, "left_end.xyz"))
+    assert len(frames) == 9 and frames[0].coords == left.coords
+    run(hcn, "submit", "--no-squeue")
+    capsys.readouterr()
+    run(hcn, "reset", "S1", "--stage", "NEB", "--no-squeue", "--force")
+    assert "runs again from its starting path" in capsys.readouterr().out
+    inp = open(os.path.join(folder, "orca.inp")).read()
+    assert 'Restart_ALLXYZFile "start_path.allxyz"' in inp and "NImages 7" in inp
+    assert os.path.isfile(os.path.join(folder, "start_path.allxyz"))
+    # an image with other atoms: CHECK
+    bad = chem.Molecule(list(reversed(left.symbols)), list(reversed(left.coords)))
+    nb.write_allxyz(os.path.join(hcn, "neb", "S1_path.allxyz"), [left, bad, left])
+    os.rename(folder, folder + "_away")
+    stage, detail, _ = progress(hcn, "S1")
+    assert stage == "CHECK" and "does not have the atoms of the NEB ends" in detail
+
+
 def test_a_step_can_choose_scan_or_neb_itself(hcn, fake_sbatch, capsys):
     """'step2: scan' under a step runs its Step 2 as a SCAN although neb.enabled is on (and 'step2: neb' the other way
     round); the start approval of a SCAN step needs no end files."""
@@ -324,3 +404,111 @@ def test_a_step_can_take_the_neb_when_the_project_scans(hcn, capsys):
     capsys.readouterr()
     run(hcn, "validate")
     assert "both end files for 1 of 1 step(s)" in capsys.readouterr().out
+
+
+def test_an_neb_end_can_hold_distances_while_it_is_optimised(hcn, capsys):
+    """neb/<step>_<side>.constraints: the distances an end of more than one molecule keeps while it is optimised
+    (%GEOM Constraints), so that its molecules stay as set up for the step; next --refresh takes the file again; the
+    approval of the start does not depend on it."""
+    import pytest
+    from mechflow import neb
+    add_complex(hcn)
+    settings(hcn, approval=True)
+    hcn_ends(hcn)
+    left = HCN + WATER_IN_C9
+    right = [HCN[0], HCN[1], ("H", (-2.05, 0.36, 0.0))] + WATER_IN_C9
+    write(os.path.join(hcn, "neb", "S2_left.xyz"), xyz(left, "S2 left"))
+    write(os.path.join(hcn, "neb", "S2_right.xyz"), xyz(right, "S2 right"))
+    p = Project.load(hcn)
+    before = neb.ends_digest(p, p.steps["S2"])
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "# held\nB 0 3   # C...O, the water stays\nB 2 3 1.9\n")
+    assert neb.ends_digest(p, p.steps["S2"]) == before                 # not part of the approved start
+    run(hcn, "approve", "S2", "--start", "--no-squeue")
+    run(hcn, "next", "--no-squeue")
+    fake_orca.finish_ready_jobs(hcn)                                   # Step 1
+    run(hcn, "next", "--no-squeue")
+    ends = os.path.join(hcn, "calcs/Steps/S2/Step2Bb_Ends")
+    inp = open(os.path.join(ends, "Left", "orca.inp")).read()
+    assert "%GEOM\n    Constraints" in inp and "{ B 0 3 C }   # C...O, the water stays" in inp and \
+        "{ B 2 3 1.9000 C }" in inp and inp.index("%GEOM") < inp.index("* xyzfile")
+    assert "Constraints" not in open(os.path.join(ends, "Right", "orca.inp")).read()     # no file: nothing held
+    # the file changes before the job is submitted: next --refresh writes the input again with it
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "B 1 4\n")
+    run(hcn, "next", "--refresh", "--no-squeue")
+    inp = open(os.path.join(ends, "Left", "orca.inp")).read()
+    assert "{ B 1 4 C }" in inp and "B 0 3" not in inp
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "B 1 99\n")         # a bad line: that job is left as it was
+    capsys.readouterr()
+    run(hcn, "next", "--refresh", "--no-squeue")
+    assert "Step2Bb_Ends/Left: not rewritten (S2_left.constraints line 1: atoms from 0 to 5" in capsys.readouterr().out
+    assert "{ B 1 4 C }" in open(os.path.join(ends, "Left", "orca.inp")).read()
+    for bad in ("B 0 99\n", "X 1 2\n", "B 1 1\n", "B one 2\n"):
+        write(os.path.join(hcn, "neb", "S2_left.constraints"), bad)
+        with pytest.raises(ValueError):
+            neb.read_constraints(neb.constraints_file(p, p.steps["S2"], "left"), len(left))
+
+
+def test_a_reset_end_job_takes_the_held_distances_of_its_file(hcn, capsys):
+    """An end optimisation written before its constraints file existed (or with other distances), then stopped:
+    'mechflow reset' restarts it from its last geometry with the distances the file holds now, and --from-scratch
+    has 'mechflow next' write it again with them."""
+    import json
+    from mechflow.orca import META
+    add_complex(hcn)
+    settings(hcn, approval=False)
+    hcn_ends(hcn)
+    left = HCN + WATER_IN_C9
+    right = [HCN[0], HCN[1], ("H", (-2.05, 0.36, 0.0))] + WATER_IN_C9
+    write(os.path.join(hcn, "neb", "S2_left.xyz"), xyz(left, "S2 left"))
+    write(os.path.join(hcn, "neb", "S2_right.xyz"), xyz(right, "S2 right"))
+    run(hcn, "next", "--no-squeue")
+    fake_orca.finish_ready_jobs(hcn)                                   # Step 1
+    run(hcn, "next", "--no-squeue")                                    # the end jobs, nothing held
+    d = os.path.join(hcn, "calcs/Steps/S2/Step2Bb_Ends/Left")
+    assert "Constraints" not in open(os.path.join(d, "orca.inp")).read()
+    # it ran for a while and was cancelled (the time limit), then the constraints file came
+    mol = chem.read_xyz(os.path.join(d, "left_end.xyz"))
+    chem.write_xyz(os.path.join(d, "orca.xyz"), mol, "Coordinates from ORCA-job orca")
+    write(os.path.join(d, "output.out"), "Program Version 6.1.0\nGEOMETRY OPTIMIZATION CYCLE   3\n")
+    write(os.path.join(d, "slurm-555.err"), "slurmstepd: error: *** JOB 555 ON node CANCELLED AT 2026-01-01 ***\n")
+    write(os.path.join(d, ".submitted"), "555\n")
+    assert job_state(d) == "failed"
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "B 0 3   # the water stays\n")
+    run(hcn, "reset", "S2", "--stage", "Ends", "--no-squeue")
+    assert job_state(d) == "ready"
+    inp = open(os.path.join(d, "orca.inp")).read()
+    assert "{ B 0 3 C }   # the water stays" in inp and "last_geometry_restart.xyz" in inp
+    assert json.load(open(os.path.join(d, META)))["constraints"] == [["B 0 3 C", "the water stays"]]
+    # from scratch: 'next' writes it again from the end file, with what the file holds now
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "B 2 3 1.8\n")
+    write(os.path.join(d, ".submitted"), "556\n")
+    write(os.path.join(d, "slurm-556.err"), "slurmstepd: error: *** JOB 556 ON node CANCELLED AT 2026-01-01 ***\n")
+    write(os.path.join(d, "output.out"), "Program Version 6.1.0\n")
+    assert job_state(d) == "failed"
+    run(hcn, "reset", "S2", "--stage", "Ends", "--from-scratch", "--no-squeue")
+    run(hcn, "next", "--no-squeue")
+    inp = open(os.path.join(d, "orca.inp")).read()
+    assert "{ B 2 3 1.8000 C }" in inp and "B 0 3" not in inp and "* xyzfile 0 1 left_end.xyz" in inp
+
+
+def test_validate_counts_the_held_distances_and_finds_a_bad_line(hcn, capsys):
+    add_complex(hcn)
+    settings(hcn, approval=False)
+    hcn_ends(hcn)
+    left = HCN + WATER_IN_C9
+    right = [HCN[0], HCN[1], ("H", (-2.05, 0.36, 0.0))] + WATER_IN_C9
+    write(os.path.join(hcn, "neb", "S2_left.xyz"), xyz(left, "S2 left"))
+    write(os.path.join(hcn, "neb", "S2_right.xyz"), xyz(right, "S2 right"))
+    write(os.path.join(hcn, "neb", "S2_left.constraints"), "B 0 3\n")
+    capsys.readouterr()
+    run(hcn, "validate")
+    out = capsys.readouterr().out
+    assert "1 NEB end(s) keep some distances while they are optimised" in out and "No problems found" in out
+    write(os.path.join(hcn, "neb", "S2_right.constraints"), "B 0 42\n")
+    try:
+        run(hcn, "validate")
+    except SystemExit:
+        pass
+    r = capsys.readouterr()
+    assert "step S2: S2_right.constraints line 1: atoms from 0 to 5, each once: B 0 42" in r.out + r.err and \
+        "1 problem(s) to fix" in r.out

@@ -188,6 +188,7 @@ neb:
   ends: "neb/{step}_{side}.xyz"   # the two ends of each step: neb/S5a_left.xyz and neb/S5a_right.xyz
   images: 8                       # NImages: the images between the two ends (ORCA's default 8)
   ts: "neb/{step}_ts.xyz"         # optional: a TS guess for a step (only where the file is there)
+  path: "neb/{step}_path.allxyz"  # optional: a starting path for a step, every image (only where the file is there)
   block: |                        # more lines for the %NEB block
     Interpolation IDPP
 ```
@@ -207,6 +208,20 @@ before the NEB runs. `mechflow validate` says for how many steps both end files 
   (`Step2Bb_Ends/Left`, `Right`; job kind `nebend`, `orca.keywords.nebend`). If its bonds change there (a proton
   went back, the water added again), the step stops (CHECK): look at it, then `mechflow accept S5` or place the
   molecules differently.
+- Such an end can keep some distances while it is optimised, so that its molecules stay where they react (they do
+  not slide apart, swap hydrogen bonds or pass a proton on): a file next to the end file with `.constraints` for
+  `.xyz` (e.g. `neb/S5_left.constraints`), one per line in ORCA's numbering (from 0): `B i j` (a distance),
+  `A i j k` (an angle) or `D i j k l` (a dihedral), held at its value in the end file or at a value given after the
+  atoms; `#` starts a comment, copied into the input. mechflow writes them into the end's optimisation as
+  `%GEOM Constraints`. Typically the bonds the step makes or breaks between the molecules, and a hydrogen bond that
+  holds a molecule to the others. The file is not part of the approved start (the end files are); `mechflow next
+  --refresh` takes it again for an end job that is written but not yet submitted.
+
+  ```text
+  # S5 left end
+  B 12 44     # O12...H44, the proton the acid gives
+  B 0 61 3.2  # C0...O61, the water held at 3.2 A
+  ```
 - The NEB-CI (`Step2Bb_NEB`, job kind `neb`, `orca.keywords.neb`: `!NEB-CI` by default) runs from the left end to the
   right end (`NEB_END_XYZFILE`), and its climbing image is the TS guess for the OptTS. `mechflow next S5 --image 12
   --force` takes another image of the path instead.
@@ -216,6 +231,14 @@ before the NEB runs. `mechflow validate` says for how many steps both end files 
   does not have to be accurate. It must have the ends' atoms in the same order (otherwise the step stops at CHECK).
   An approved start also covers this file. A restart from the last path (`mechflow reset S5 --stage NEB`) does not
   use it.
+- A step whose starting path file (`neb.path`, an ORCA `.allxyz`: xyz frames with a `>` line between them) is there
+  starts its NEB from it (`Restart_ALLXYZFile`), e.g. the points of a SCAN interpolated to the images wanted. The file
+  holds every image, the two ends included, each with the ends' atoms in the same order (otherwise the step stops at
+  CHECK). The NEB gets as many images as the file holds between its ends (`NImages`), whatever `images` or
+  `neb_images` say; its first and last frames are replaced by the ends the NEB uses (after their optimisation, for an
+  end of more than one molecule). A TS guess is then not used. An approved start also covers this file. A reset of an
+  NEB that stopped before it wrote a path of its own starts from the starting path again; one that wrote a path runs
+  on from that.
 - A step can have its own number of images: `neb_images: 100` in its entry in `steps:` (e.g. a long path, or one
   where two protons move). An NEB already written keeps its count: `mechflow reset S5 --stage NEB --from-scratch`,
   then `mechflow next`, writes it again.

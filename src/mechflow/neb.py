@@ -34,6 +34,7 @@ MEP_FILE = "orca_MEP_trj.xyz"
 ALLXYZ = "orca_MEP.allxyz"
 RESTART_ALLXYZ = "restart_path.allxyz"
 TS_GUESS = "ts_guess.xyz"
+START_PATH = "start_path.allxyz"
 APPROVALS = ("start", "guess")
 ACCEPTED = ".accepted"
 KCAL_KJ = 4.184
@@ -51,14 +52,116 @@ def enabled(project, st=None):
 
 
 def images(project, st=None):
-    """NImages: the step's own neb_images, else neb.images (ORCA's default 8)."""
+    """NImages: as many as the step's starting path (neb.path) holds between its ends; else the step's own neb_images,
+    else neb.images (ORCA's default 8)."""
+    if st is not None:
+        pth = path_file(project, st)
+        if pth:
+            try:
+                return max(len(read_allxyz(pth)) - 2, 1)
+            except (OSError, chem.XYZError):
+                pass
     own = (st.overrides or {}).get("neb_images") if st is not None else None
     return int(own or (project.settings.get("neb") or {}).get("images") or 8)
+
+
+def path_file(project, st):
+    """The step's starting path for its NEB (neb.path, e.g. "neb/{step}_path.allxyz": every image, the two ends
+    included, the same atoms in the same order as the ends), or None. The NEB starts from it (Restart_ALLXYZFile) with as
+    many images as it holds between its ends; its end frames are replaced by the ends the NEB uses."""
+    pattern = (project.settings.get("neb") or {}).get("path")
+    if not pattern:
+        return None
+    f = project.path(str(pattern).format(step=st.id))
+    return f if os.path.isfile(f) else None
+
+
+def read_allxyz(path):
+    """The frames of an ORCA .allxyz file (xyz frames, '>' lines between them)."""
+    with open(path) as fh:
+        text = fh.read()
+    frames = []
+    for block in re.split(r"(?m)^\s*>\s*$", text):
+        lines = [ln for ln in block.splitlines()]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        k = 0
+        while k < len(lines):
+            if not lines[k].strip():
+                k += 1
+                continue
+            mol, k = chem._parse_frame(lines, k, path)
+            frames.append(mol)
+    return frames
+
+
+def write_allxyz(path, frames):
+    with open(path, "w") as fh:
+        for n, mol in enumerate(frames):
+            if n:
+                fh.write(">\n")
+            fh.write("%d\n%s\n" % (len(mol), (mol.comment or "").replace("\n", " ")))
+            for s, (x, y, z) in zip(mol.symbols, mol.coords):
+                fh.write("%-2s %14.8f %14.8f %14.8f\n" % (s, x, y, z))
 
 
 def end_file(project, st, side):
     pattern = str((project.settings.get("neb") or {}).get("ends") or "neb/{step}_{side}.xyz")
     return project.path(pattern.format(step=st.id, side=side))
+
+
+def constraints_file(project, st, side):
+    """The distances to hold while that end is optimised: the end file's name with .constraints for .xyz (e.g.
+    neb/S5_left.constraints). One per line, ORCA's numbering (from 0): 'B i j' (a distance), 'A i j k' (an angle),
+    'D i j k l' (a dihedral), each held at its value in the end file, or at a value given after the atoms; '#' starts
+    a comment, which is copied into the input."""
+    f = end_file(project, st, side)
+    return (f[:-4] if f.endswith(".xyz") else f) + ".constraints"
+
+
+def read_constraints(path, natoms):
+    """[(spec for ORCA's %GEOM Constraints, comment)] from a constraints file ([] without one); ValueError for a line
+    that is not one, or an atom that the end does not have."""
+    if not os.path.isfile(path):
+        return []
+    want = {"B": 2, "A": 3, "D": 4}
+    out = []
+    for k, raw in enumerate(open(path).read().splitlines(), 1):
+        line, _, note = raw.partition("#")
+        w = line.split()
+        if not w:
+            continue
+        kind = w[0].upper()
+        if kind not in want or len(w) not in (1 + want[kind], 2 + want[kind]):
+            raise ValueError("%s line %d: not a constraint ('B i j', 'A i j k' or 'D i j k l', and an optional value): %s"
+                             % (os.path.basename(path), k, raw.strip()))
+        try:
+            atoms = [int(x) for x in w[1:1 + want[kind]]]
+            value = float(w[1 + want[kind]]) if len(w) == 2 + want[kind] else None
+        except ValueError:
+            raise ValueError("%s line %d: atoms are whole numbers: %s" % (os.path.basename(path), k, raw.strip()))
+        if any(a < 0 or a >= natoms for a in atoms) or len(set(atoms)) != len(atoms):
+            raise ValueError("%s line %d: atoms from 0 to %d, each once: %s" % (os.path.basename(path), k, natoms - 1,
+                                                                             raw.strip()))
+        spec = "%s %s%s C" % (kind, " ".join(str(a) for a in atoms), "" if value is None else " %.4f" % value)
+        out.append((spec, note.strip()))
+    return out
+
+
+def end_job_constraints(project, info):
+    """Put an NEB end job's held distances, read again from its step's constraints file, into its job parameters
+    (info: the .mechflow.json of a 'nebend' job, or the info of one being written again), so that 'mechflow next
+    --refresh' and 'mechflow reset' write them as the file has them now. Other jobs are left as they are."""
+    if info.get("kind", "nebend") != "nebend" or info.get("stage") != "Ends" or info.get("item") not in project.steps \
+            or info.get("side") not in ("left", "right"):
+        return info
+    st = project.steps[info["item"]]
+    natoms = len(chem.read_xyz(end_file(project, st, info["side"])).symbols)
+    cons = read_constraints(constraints_file(project, st, info["side"]), natoms)
+    info.pop("constraints", None)
+    if cons:
+        info["constraints"] = [list(c) for c in cons]
+    return info
 
 
 def ts_file(project, st):
@@ -94,6 +197,10 @@ def ends_digest(project, st):
     if ts:                                    # (steps without a TS guess keep the checksum they had before neb.ts)
         with open(ts, "rb") as fh:
             h.update(b"(ts)" + fh.read())
+    pth = path_file(project, st)
+    if pth:                                   # (likewise for a starting path, neb.path)
+        with open(pth, "rb") as fh:
+            h.update(b"(path)" + fh.read())
     return h.hexdigest()
 
 
@@ -235,6 +342,15 @@ def _check_ends(project, st, ends, queue):
     if left.symbols != right.symbols:
         return "CHECK", "the two NEB ends do not have the same atoms in the same order (%d and %d atoms)" % (
             len(left), len(right))
+    pth = path_file(project, st)
+    if pth:
+        try:
+            frames = read_allxyz(pth)
+        except (OSError, chem.XYZError) as exc:
+            return "CHECK", "the starting path %s cannot be read: %s" % (os.path.relpath(pth, project.root), exc)
+        if len(frames) < 3 or any(f.symbols != left.symbols for f in frames):
+            return "CHECK", "the starting path %s does not have the atoms of the NEB ends in the same order in every image " \
+                "(or has fewer than 3 images)" % os.path.relpath(pth, project.root)
     ts = ts_file(project, st)
     if ts and chem.read_xyz(ts).symbols != left.symbols:
         return "CHECK", "the TS guess %s does not have the atoms of the NEB ends in the same order" % (
@@ -267,10 +383,11 @@ def progress(project, st, queue=None):
         ok, why = approval_state(project, st, "start")
         if not ok:
             files = " and ".join(os.path.relpath(ends[s]["file"], project.root) for s, _ in SIDES)
-            ts = ts_file(project, st)
+            ts, pth = ts_file(project, st), path_file(project, st)
+            extra = (", starting path %s (%d images)" % (os.path.relpath(pth, project.root), images(project, st))) if pth else \
+                (", TS guess " + os.path.relpath(ts, project.root)) if ts else ""
             return "approve", "%sNEB ends ready (%s%s): look at them, then 'mechflow approve %s --start'" % (
-                (why + "; ") if why else "", files, (", TS guess " + os.path.relpath(ts, project.root)) if ts else "",
-                st.id), None
+                (why + "; ") if why else "", files, extra, st.id), None
         to_opt = [s for s, _ in SIDES if ends[s]["opt"]]
         if any(ends[s]["state"] == "absent" for s in to_opt):
             why = lambda s_: "marked 'optimise first'" if wants_optimisation(ends[s_]["mol"]) else "more than one molecule"  # noqa: E731
@@ -313,8 +430,12 @@ def prepare(project, st, action, image=None):
             name = "%s_end.xyz" % side
             chem.write_xyz(os.path.join(folder, name), e["mol"], "%s %s end (from %s)  charge=%d mult=%d" % (
                 st.id, side, os.path.relpath(e["file"], project.root), st.charge, st.mult))
+            cons = read_constraints(constraints_file(project, st, side), len(e["mol"].symbols))
+            info = {"item": st.id, "stage": "Ends", "side": side}
+            if cons:                          # held while this end is optimised (%GEOM Constraints)
+                info["constraints"] = [list(c) for c in cons]
             write_job(folder, project.settings, "nebend", name, st.charge, st.mult, jobname(project, st.id, "End" + label),
-                      overrides=st.overrides, info={"item": st.id, "stage": "Ends", "side": side})
+                      overrides=st.overrides, info=info)
             written.append(side)
         _write_step_info(project, st)
         return "optimisation of the %s NEB end%s (more than one molecule)" % (" and ".join(written),
@@ -331,7 +452,19 @@ def prepare(project, st, action, image=None):
             chem.write_xyz(os.path.join(folder, name), mol, "%s %s end  charge=%d mult=%d" % (st.id, side, st.charge, st.mult))
             lines.append("%s: %s" % (name, os.path.relpath(e["xyz"], project.root)))
         info = {"item": st.id, "stage": "NEB", "neb_end": RIGHT_END}
-        ts = ts_file(project, st)
+        overrides = dict(st.overrides or {})
+        ts, pth = ts_file(project, st), path_file(project, st)
+        if pth:                               # a starting path: every image given (Restart_ALLXYZFile)
+            frames = read_allxyz(pth)
+            used = [chem.read_xyz(os.path.join(folder, LEFT_END)), chem.read_xyz(os.path.join(folder, RIGHT_END))]
+            if len(frames) < 3 or any(f.symbols != used[0].symbols for f in frames):
+                raise ValueError("the starting path %s does not have the atoms of the NEB ends" % os.path.relpath(pth, project.root))
+            frames = [used[0]] + frames[1:-1] + [used[1]]      # its ends: the ones the NEB uses (optimised first, if so)
+            write_allxyz(os.path.join(folder, START_PATH), frames)
+            lines.append("%s: %s (every image; its two end frames are the ends above)" % (START_PATH, os.path.relpath(pth, project.root)))
+            info["restart_allxyz"] = START_PATH
+            overrides["neb_images"] = len(frames) - 2
+            ts = None
         if ts:                                # the starting path goes through the TS guess (NEB_TS_XYZFILE)
             chem.write_xyz(os.path.join(folder, TS_GUESS), chem.read_xyz(ts), "%s TS guess  charge=%d mult=%d" % (
                 st.id, st.charge, st.mult))
@@ -341,9 +474,10 @@ def prepare(project, st, action, image=None):
             fh.write("The NEB-CI of %s runs from %s (left side of the reaction) to %s (right side):\n%s\n" % (
                 st.id, LEFT_END, RIGHT_END, "\n".join("  " + x for x in lines)))
         write_job(folder, project.settings, "neb", LEFT_END, st.charge, st.mult, jobname(project, st.id, "NEB"),
-                  overrides=st.overrides, info=info)
+                  overrides=overrides, info=info)
         _write_step_info(project, st)
-        return "NEB-CI with %d images between the two ends%s" % (images(project, st), ", through the TS guess" if ts else "")
+        return "NEB-CI with %d images between the two ends%s" % (images(project, st), ", from the starting path" if pth else
+                                                                ", through the TS guess" if ts else "")
     if action == "prepare_optts":
         nd = os.path.join(sd, NEB)
         folder = os.path.join(sd, OPTTS)
