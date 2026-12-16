@@ -286,7 +286,9 @@ stage_overrides:                         # different settings for one kind of jo
   sp:    {maxcore: 4000, mem_per_cpu: 5000MB}   # the single points (single_point)
 ```
 
-Individual species (in `species:`) and steps (`resources:` in a step) can override these too.
+Individual species (in `species:`) and steps (`resources:` in a step) can override these too. Their own settings
+come after `stage_overrides`, except for the single points: there `stage_overrides.sp` comes last, so a
+small step given less memory for its DFT jobs keeps the memory its single point needs.
 
 ## scan
 

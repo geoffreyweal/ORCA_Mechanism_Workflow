@@ -153,3 +153,18 @@ def test_print_binding_runs_in_bash(tmp_path):
     res = subprocess.run(["/bin/bash", "-e", "-c", orca.PRINT_BINDING + "; echo still-running"],
                          capture_output=True, text=True, env=env)
     assert "could not be printed" in res.stdout and "still-running" in res.stdout
+
+
+def test_a_single_point_keeps_its_stage_settings_over_a_steps_own_resources():
+    from mechflow import orca
+    settings = {"resources": {"nprocs": 32, "maxcore": 1200},
+                "slurm": {"mem_per_cpu": "1400M", "time": "3-00:00"},
+                "stage_overrides": {"sp": {"maxcore": 5000, "mem_per_cpu": "6000MB"},
+                                    "optts": {"time": "6-00:00"}}}
+    own = {"maxcore": 600, "mem_per_cpu": "768M"}
+    res, slurm = orca.job_settings(settings, "optts", own)       # the step's own memory wins for its DFT jobs
+    assert res["maxcore"] == 600 and slurm["mem_per_cpu"] == "768M" and slurm["time"] == "6-00:00"
+    res, slurm = orca.job_settings(settings, "sp", own)          # the single point keeps the stage's memory
+    assert res["maxcore"] == 5000 and slurm["mem_per_cpu"] == "6000MB"
+    res, slurm = orca.job_settings(settings, "sp", {"nprocs": 16})  # other own settings still apply
+    assert res["nprocs"] == 16 and res["maxcore"] == 5000

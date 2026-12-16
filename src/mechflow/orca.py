@@ -26,10 +26,17 @@ PRINT_BINDING = (
 
 
 def job_settings(settings, kind, overrides=None):
-    """resources + slurm settings for a job of this kind (stage_overrides and per-item overrides applied)."""
+    """resources + slurm settings for a job of this kind (stage_overrides and per-item overrides applied).
+
+    A step's or species' own settings (`resources:` in its entry) come after the stage's, except for a single
+    point: its stage settings (e.g. the memory of a coupled-cluster method) come last, so that a small step's
+    own memory for its DFT jobs does not shrink its single point.
+    """
     res = dict(settings["resources"])
     slurm = dict(settings["slurm"])
-    for extra in ((settings.get("stage_overrides") or {}).get(kind) or {}, overrides or {}):
+    stage = (settings.get("stage_overrides") or {}).get(kind) or {}
+    order = (overrides or {}, stage) if kind == "sp" else (stage, overrides or {})
+    for extra in order:
         for k, v in extra.items():
             if k in ("keywords", "neb_images", "step2"):  # ORCA input / route settings, not resources
                 continue
